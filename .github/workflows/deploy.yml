@@ -1,0 +1,229 @@
+name: Deploy GitHub Pages
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: github-pages
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/configure-pages@v5
+
+      - name: Assemble public site
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path, PurePosixPath
+          from html.parser import HTMLParser
+          from urllib.parse import urlsplit, urlunsplit, unquote, quote
+          import html
+          import json
+          import posixpath
+          import shutil
+
+          root = Path.cwd()
+          site = root / '_site'
+          site.mkdir()
+          # An event can opt into an explicit public/ directory. Otherwise only
+          # browser-facing file types are copied; private material never belongs there.
+          allowed = {'.html', '.htm', '.css', '.js', '.mjs', '.json', '.svg', '.png',
+                     '.jpg', '.jpeg', '.gif', '.webp', '.avif', '.ico', '.woff', '.woff2',
+                     '.ttf', '.otf', '.wasm', '.mp3', '.mp4', '.webm', '.ogg', '.wav',
+                     '.pdf', '.webmanifest', '.txt', '.vtt'}
+          ignored = {'node_modules', 'tests', 'test', 'docs', 'scripts', '__pycache__',
+                     'private', 'backups', 'coverage'}
+          reserved = {'_events', '_site', 'index.html'}
+          claims = {}
+
+          def fail(msg):
+              raise RuntimeError(msg)
+
+          def write(path, content):
+              dst = site / path
+              if dst.exists():
+                  fail(f'Public path collision: {path}')
+              dst.parent.mkdir(parents=True, exist_ok=True)
+              dst.write_text(content, encoding='utf-8')
+
+          def copy(src, path):
+              dst = site / path
+              if dst.exists():
+                  fail(f'Public path collision: {path}')
+              dst.parent.mkdir(parents=True, exist_ok=True)
+              shutil.copy2(src, dst)
+
+          def browser_files(folder, explicit):
+              for file in sorted(folder.rglob('*')):
+                  if file.is_symlink():
+                      fail(f'Symlink not supported: {file}')
+                  if not file.is_file():
+                      continue
+                  rel = file.relative_to(folder)
+                  if any(p.startswith('.') or p.lower() in ignored for p in rel.parts):
+                      continue
+                  name = file.name.lower()
+                  if name.startswith(('readme', 'license', 'deploy-', 'serve.', 'package', 'tsconfig', 'firebase.transition')):
+                      continue
+                  if name in {'firebase.json', 'firebase-debug.log'} or 'firestore.' in name or 'service-account' in name or 'credential' in name:
+                      continue
+                  if file.suffix.lower() in allowed:
+                      yield rel, file
+
+          def public_url(path):
+              p = path.as_posix()
+              if path.name.lower() == 'index.html':
+                  p = path.parent.as_posix()
+                  return '/' if p == '.' else '/' + quote(p, safe='/') + '/'
+              return '/' + quote(p, safe='/')
+
+          def claim(path, owner):
+              top = path.parts[0]
+              if top in reserved:
+                  fail(f'Reserved public path: {path}')
+              previous = claims.setdefault(top, owner)
+              if previous != owner:
+                  fail(f'Route collision: /{top} ({previous} and {owner})')
+
+          def redirect(path, target):
+              write(path, '<!doctype html><html lang="ko"><meta charset="utf-8">'
+                    '<title>페이지 이동</title><script>location.replace('
+                    + json.dumps(target) + '+location.search+location.hash)</script>'
+                    + '<a href="' + html.escape(target, quote=True) + '">이동</a></html>')
+
+          class Rewrite(HTMLParser):
+              def __init__(self, event, rel, routes, files):
+                  super().__init__(convert_charrefs=False)
+                  self.event, self.rel, self.routes, self.files = event, rel, routes, files
+                  self.out = []
+
+              def resolve(self, value, navigation=False):
+                  # Root-relative paths already refer to the deployed site.
+                  u = urlsplit(value)
+                  if u.scheme or u.netloc or value.startswith('/') or not u.path:
+                      return value
+                  path = posixpath.normpath(posixpath.join(self.rel.parent.as_posix(), unquote(u.path)))
+                  if path == '..' or path.startswith('../'):
+                      # A link out of the event points to the site root or another public URL.
+                      if navigation:
+                          p = '/' + quote(posixpath.normpath('/' + path).lstrip('/'), safe='/')
+                          if u.path.endswith('/') and not p.endswith('/'):
+                              p += '/'
+                          return urlunsplit(('', '', p, u.query, u.fragment))
+                      fail(f'Asset outside event: {self.event}/{self.rel}: {value}')
+                  p = PurePosixPath(path)
+                  page = p / 'index.html' if p / 'index.html' in self.routes else p
+                  if page in self.routes:
+                      target = public_url(self.routes[page])
+                  elif p in self.files:
+                      target = '/_events/' + quote(self.event, safe='') + '/' + quote(p.as_posix(), safe='/')
+                  elif navigation:
+                      # A generated route may already be named directly in a relative link.
+                      return value
+                  else:
+                      # Runtime-generated optional assets still resolve within their event.
+                      target = '/_events/' + quote(self.event, safe='') + '/' + quote(p.as_posix(), safe='/')
+                  return urlunsplit(('', '', target, u.query, u.fragment))
+
+              def tag(self, tag, attrs, closed=False):
+                  if tag == 'base' and any(k == 'href' for k, v in attrs):
+                      fail(f'Existing base href needs explicit migration: {self.event}/{self.rel}')
+                  # Leave SVG fragment references and inline JS untouched.
+                  changed = False
+                  result = []
+                  for k, v in attrs:
+                      new = v
+                      if v is not None:
+                          if k in {'src', 'poster', 'data-src'} or (tag == 'object' and k == 'data'):
+                              new = self.resolve(v)
+                          elif k == 'href':
+                              new = self.resolve(v, tag in {'a', 'area'})
+                          elif k in {'action', 'formaction'}:
+                              new = self.resolve(v, True)
+                          elif k == 'srcset' and 'data:' not in v:
+                              parts = []
+                              for item in v.split(','):
+                                  s = item.strip().split(maxsplit=1)
+                                  if s:
+                                      parts.append(' '.join([self.resolve(s[0])] + s[1:]))
+                              new = ', '.join(parts)
+                      changed |= new != v
+                      result.append((k, new))
+                  if not changed:
+                      self.out.append(self.get_starttag_text())
+                  else:
+                      self.out.append('<' + tag + ''.join(' ' + k if v is None else
+                          ' ' + k + '="' + html.escape(v, quote=True) + '"' for k, v in result)
+                          + (' />' if closed else '>'))
+
+              def handle_starttag(self, tag, attrs): self.tag(tag, attrs)
+              def handle_startendtag(self, tag, attrs): self.tag(tag, attrs, True)
+              def handle_endtag(self, tag): self.out.append('</' + tag + '>')
+              def handle_data(self, data): self.out.append(data)
+              def handle_comment(self, data): self.out.append('<!--' + data + '-->')
+              def handle_decl(self, decl): self.out.append('<!' + decl + '>')
+              def handle_entityref(self, name): self.out.append('&' + name + ';')
+              def handle_charref(self, name): self.out.append('&#' + name + ';')
+              def handle_pi(self, data): self.out.append('<?' + data + '>')
+
+          copy(root / 'index.html', PurePosixPath('index.html'))
+          events = []
+          for event in sorted(root.iterdir()):
+              if not event.is_dir() or event.name.startswith('.') or event.name in ignored | reserved:
+                  continue
+              explicit = (event / 'public').is_dir()
+              folder = event / 'public' if explicit else event
+              files = {PurePosixPath(rel.as_posix()): file for rel, file in browser_files(folder, explicit)}
+              pages = [p for p in files if p.suffix.lower() in {'.html', '.htm'}]
+              if not pages:
+                  continue
+              routes = {}
+              for p in pages:
+                  # The event hub keeps its event name; all child page paths drop it.
+                  dst = PurePosixPath(event.name) / p if p == PurePosixPath('index.html') else p
+                  claim(dst, event.name)
+                  routes[p] = dst
+              events.append((event.name, files, routes))
+
+          for event, files, routes in events:
+              for p, src in files.items():
+                  if p not in routes:
+                      copy(src, PurePosixPath('_events', event) / p)
+              for p, dst in routes.items():
+                  parser = Rewrite(event, p, routes, files)
+                  parser.feed(files[p].read_text(encoding='utf-8'))
+                  parser.close()
+                  write(dst, ''.join(parser.out))
+                  # Legacy URLs and any module-relative navigation to HTML still work.
+                  old = PurePosixPath(event) / p
+                  if old != dst:
+                      claim(old, event)
+                      redirect(old, public_url(dst))
+                  redirect(PurePosixPath('_events', event) / p, public_url(dst))
+              print(event, {str(p): public_url(dst) for p, dst in routes.items()})
+          PY
+
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: _site
+
+      - name: Deploy
+        id: deployment
+        uses: actions/deploy-pages@v4
